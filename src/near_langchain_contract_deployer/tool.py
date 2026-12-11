@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from typing import Any, Optional, Type
 
 from langchain_core.tools import BaseTool
@@ -9,13 +11,18 @@ from pydantic import BaseModel, Field
 from .deployer import ContractDeployerEngine
 from .errors import NEARContractDeployerError
 
+NEAR_ACCOUNT_RE = re.compile(r"^(?:[a-f0-9]{64}|(?:[a-z0-9]+[-_])*[a-z0-9]+(?:\.(?:[a-z0-9]+[-_])*[a-z0-9]+)*)$")
+
 
 class DeployInput(BaseModel):
     contract_path: str = Field(description="Path to compiled WASM contract")
     account_id: Optional[str] = Field(default=None, description="NEAR account to deploy to")
     network: str = Field(default="testnet", description="mainnet or testnet")
     dry_run: bool = Field(default=True, description="If true, only estimate and do not send transaction")
-    private_key: Optional[str] = Field(default=None, description="ed25519 private key for live deploy")
+    private_key: Optional[str] = Field(
+        default=None,
+        description="Optional ed25519 private key (prefer setting NEAR_PRIVATE_KEY env var instead of passing in prompt)",
+    )
     signer_id: Optional[str] = Field(default=None, description="Optional signer account, defaults to account_id")
 
 
@@ -44,22 +51,35 @@ class NEARContractDeployer(BaseTool):
                     "account_id is required",
                     {"hint": "pass account_id for estimate/deploy"},
                 )
+            if len(account_id) < 2 or len(account_id) > 64 or not NEAR_ACCOUNT_RE.match(account_id):
+                raise NEARContractDeployerError(
+                    "invalid_account_id",
+                    "account_id must be a valid NEAR account identifier",
+                    {"account_id": account_id},
+                )
+            if network not in {"mainnet", "testnet"}:
+                raise NEARContractDeployerError(
+                    "invalid_network",
+                    "network must be mainnet or testnet",
+                    {"network": network},
+                )
 
             estimate = self.engine.estimate(contract_path=contract_path, network=network)
             near_usd = estimate["near"]["estimated_fee_usd"]
             eth_usd = estimate["ethereum_equivalent"]["estimated_fee_usd"]
 
-            if dry_run or not private_key:
+            resolved_key = private_key or os.environ.get("NEAR_PRIVATE_KEY")
+            if dry_run or not resolved_key:
                 return (
                     f"Estimated deploy cost on NEAR: ${near_usd:.4f} "
                     f"(Ethereum equivalent: ${eth_usd:.2f}). "
-                    "Dry-run completed; pass dry_run=false and private_key for live deployment."
+                    "Dry-run completed; set NEAR_PRIVATE_KEY (or private_key) and pass dry_run=false for live deployment."
                 )
 
             deployed = self.engine.deploy(
                 contract_path=contract_path,
                 account_id=account_id,
-                private_key=private_key,
+                private_key=resolved_key,
                 network=network,
                 signer_id=signer_id,
             )
